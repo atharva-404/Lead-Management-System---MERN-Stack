@@ -452,7 +452,7 @@ def call_copilot(prompt: str, model: str, attempts: int = 2) -> str:
             if proc.returncode == 0 and out:
                 return out
             last = f"exit {proc.returncode}: {err}"
-            if re.search(r"(?i)quota|premium request|rate limit|not (?:authorized|authenticated)|unauthor|forbidden|401|403", err):
+            if re.search(r"(?i)quota|premium request|rate limit|not (?:authorized|authenticated)|unauthor|forbidden|401|403|re-authenticate|/login|Copilot Requests|token is valid", err):
                 raise RuntimeError(f"Copilot CLI refused the request ({last})")
         log(f"Copilot CLI attempt {attempt}/{attempts} failed: {last}")
         if attempt < attempts:
