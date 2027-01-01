@@ -148,9 +148,10 @@ class Rejected(Exception):
 
 
 def redact(text: str) -> str:
-    key = os.environ.get("OPENAI_API_KEY")
-    if key:
-        text = text.replace(key, "***")
+    for var in ("OPENAI_API_KEY", "COPILOT_GITHUB_TOKEN"):
+        secret = os.environ.get(var)
+        if secret:
+            text = text.replace(secret, "***")
     for pat in SECRET_PATTERNS:
         text = pat.sub("***REDACTED***", text)
     return text
@@ -393,6 +394,11 @@ def call_openai(prompt: str, model: str, attempts: int = 3) -> str:
         except urllib.error.HTTPError as exc:
             body = redact(exc.read().decode("utf-8", "replace")[:400])
             last = f"HTTP {exc.code}: {body}"
+            if "insufficient_quota" in body or "credit_balance_exhausted" in body:
+                raise RuntimeError(
+                    "OpenAI account has no credits or quota left. Add credits at "
+                    "https://platform.openai.com/settings/organization/billing/ and re-run"
+                ) from None
             if exc.code not in (408, 409, 429) and exc.code < 500:
                 raise RuntimeError(f"OpenAI request rejected ({last})") from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
@@ -403,8 +409,75 @@ def call_openai(prompt: str, model: str, attempts: int = 3) -> str:
     raise RuntimeError(f"OpenAI API unavailable after {attempts} attempts ({last})")
 
 
+COPILOT_PROMPT = (
+    "You are a text-only JSON generator. Do not use any tools, run commands or read files. "
+    "The complete task, the repository data and the required output format are on standard input. "
+    "Reply with ONLY the JSON object, with no commentary and no code fences."
+)
+COPILOT_ENV_KEEP = ("PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "TEMP", "TMP",
+                    "TMPDIR", "LANG", "LC_ALL", "NODE_PATH", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME", "COPILOT_GITHUB_TOKEN")
+
+
+def call_copilot(prompt: str, model: str, attempts: int = 2) -> str:
+    """Run GitHub Copilot CLI in programmatic mode: empty working dir, no tool permissions,
+    no OpenAI key in its environment. Output is still untrusted and fully validated."""
+    token = os.environ.get("COPILOT_GITHUB_TOKEN")
+    if not token:
+        raise RuntimeError("COPILOT_GITHUB_TOKEN is not set (fine-grained PAT with 'Copilot Requests')")
+    schema = json.dumps(PROPOSAL_SCHEMA)
+    full = (SYSTEM_INSTRUCTIONS + "\n\nThe JSON object MUST conform to this JSON Schema:\n" + schema
+            + "\n\n" + prompt)
+    if len(full) > 400_000:
+        raise RuntimeError("prompt too large for Copilot CLI input")
+    cmd = ["copilot", "-p", COPILOT_PROMPT, "--silent", "--no-ask-user", "--no-custom-instructions",
+           "--disable-builtin-mcps"]
+    if model and model.lower() != "auto":
+        cmd += ["--model", model]
+    env = {k: v for k, v in os.environ.items() if k in COPILOT_ENV_KEEP}
+    last = "unknown error"
+    for attempt in range(1, attempts + 1):
+        with tempfile.TemporaryDirectory() as empty_dir:      # nothing of the repo is reachable from cwd
+            try:
+                proc = subprocess.run(cmd, input=full.encode("utf-8"), capture_output=True,
+                                      cwd=empty_dir, env=env, timeout=900)
+            except FileNotFoundError:
+                raise RuntimeError("Copilot CLI not found; install it with: npm install -g @github/copilot") from None
+            except subprocess.TimeoutExpired:
+                last = "timed out"
+                proc = None
+        if proc is not None:
+            out = proc.stdout.decode("utf-8", "replace").strip()
+            err = redact(proc.stderr.decode("utf-8", "replace").strip()[-400:])
+            if proc.returncode == 0 and out:
+                return out
+            last = f"exit {proc.returncode}: {err}"
+            if re.search(r"(?i)quota|premium request|rate limit|not (?:authorized|authenticated)|unauthor|forbidden|401|403", err):
+                raise RuntimeError(f"Copilot CLI refused the request ({last})")
+        log(f"Copilot CLI attempt {attempt}/{attempts} failed: {last}")
+        if attempt < attempts:
+            time.sleep(10 * attempt)
+    raise RuntimeError(f"Copilot CLI failed after {attempts} attempts ({last})")
+
+
+def call_model(prompt: str, model: str) -> str:
+    provider = os.environ.get("AI_PROVIDER", "openai").strip().lower()
+    if provider == "copilot":
+        return call_copilot(prompt, model)
+    if provider == "openai":
+        return call_openai(prompt, model)
+    raise RuntimeError(f"unknown AI_PROVIDER {provider!r} (use 'copilot' or 'openai')")
+
+
+def extract_json_object(text: str) -> str:
+    """Copilot may wrap the JSON in prose or fences; take the outermost {...}."""
+    text = re.sub(r"```(?:json)?", "", text, flags=re.I)
+    start, end = text.find("{"), text.rfind("}")
+    return text[start:end + 1] if start != -1 and end > start else text
+
+
 def parse_proposal(text: str) -> dict:
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.I)
+    text = extract_json_object(text.strip())
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -679,7 +752,10 @@ def write_report(planned: list[Planned], proposal: dict, model: str, path: Path)
 # ----------------------------------------------------------------------------- main
 def run(root: Path, mock_response: Path | None, dry_run: bool) -> int:
     cfg = load_config(root)
-    model = os.environ.get("OPENAI_MODEL", "").strip()
+    provider = os.environ.get("AI_PROVIDER", "openai").strip().lower()
+    model = (os.environ.get("AI_MODEL") or os.environ.get("OPENAI_MODEL") or "").strip()
+    if not model and provider == "copilot":
+        model = "auto"
     if not model and mock_response is None:
         raise RuntimeError("OPENAI_MODEL is not set (configure the repository variable OPENAI_MODEL)")
     ctx = gather_context(root, cfg)
@@ -700,7 +776,7 @@ def run(root: Path, mock_response: Path | None, dry_run: bool) -> int:
         attempts = max(1, int(cfg["max_attempts"]))
         for attempt in range(1, attempts + 1):
             try:
-                proposal = parse_proposal(call_openai(prompt, model))
+                proposal = parse_proposal(call_model(prompt, model))
                 planned = plan_changes(root, cfg, ctx, proposal)
                 break
             except Rejected as exc:
