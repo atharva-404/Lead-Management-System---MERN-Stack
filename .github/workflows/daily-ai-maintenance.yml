@@ -62,11 +62,16 @@ jobs:
             echo "::warning::frontend/package-lock.json is out of sync; falling back to npm install"
             npm install --no-audit --no-fund
           }
+
+      - name: Install Copilot CLI
+        run: npm install -g @github/copilot
+
       - name: Generate a bounded improvement
         id: agent
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          AI_PROVIDER: copilot
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
           RUN_DATE: ${{ github.run_started_at }}
         run: python .github/scripts/daily_ai_maintenance.py
 
