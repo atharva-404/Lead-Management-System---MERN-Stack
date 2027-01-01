@@ -21,7 +21,7 @@ function parseXlsx(filePath){
 router.post('/', auth, upload.single('file'), async (req,res)=>{
   try{
     if(!req.file) return res.status(400).json({ message: 'No file uploaded' });
-    const allowed = ['.csv','.xlsx','.xls','axls','axl'];
+    const allowed = ['.csv','.xlsx','.xls'];
     const ext = path.extname(req.file.originalname).toLowerCase();
     if(!allowed.includes(ext)){
       // accept axls/axl names too
@@ -36,7 +36,7 @@ router.post('/', auth, upload.single('file'), async (req,res)=>{
     } else {
       rows = parseXlsx(req.file.path);
     }
-    // Basic validation: expect FirstName, Phone, Notes headers (case-insensitive)
+    // Validate if uploaded headers are correct
     rows = rows.map(r => {
       // normalize keys
       const keys = Object.keys(r);
@@ -61,7 +61,15 @@ router.post('/', auth, upload.single('file'), async (req,res)=>{
     const perAgent = Math.floor(total / agents.length);
     const remainder = total % agents.length;
 
+    // Validate required headers
+    const requiredHeaders = ['FirstName', 'Phone', 'Notes'];
+    const missingHeaders = requiredHeaders.filter(header => !keys.includes(header));
+    if (missingHeaders.length) {
+      fs.unlinkSync(req.file.path);
+      return res.status(400).json({ message: `Missing headers: ${missingHeaders.join(', ')}` });
+    }
     const distributed = [];
+
     let index = 0;
     for(let i=0;i<agents.length;i++){
       const count = perAgent + (i < remainder ? 1 : 0);
