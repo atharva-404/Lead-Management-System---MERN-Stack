@@ -2,9 +2,9 @@ name: Daily AI maintenance
 
 on:
   schedule:
-    # 09:17 Asia/Kolkata every day (GitHub supports IANA timezones for schedules).
-    - cron: "17 9 * * *"
-      timezone: "Asia/Kolkata"
+    # 09:17 Asia/Kolkata = 03:47 UTC (India has no daylight saving). Plain UTC cron avoids relying on the timezone field.
+    # GitHub may start scheduled runs late under load.
+    - cron: "47 3 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
